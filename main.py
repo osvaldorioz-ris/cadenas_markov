@@ -1,15 +1,15 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel
+from typing import Optional
 import rust_markov
 import uvicorn
 
 app = FastAPI(
-    title="Markov Chain Service",
-    description="API de Cadenas de Markov implementada en Rust con temperatura",
-    version="2.0.0"
+    title="Markov Chain Service XL",
+    description="API de Cadenas de Markov para textos extensos",
+    version="3.0.0"
 )
 
-# Variable global del modelo - IMPORTANTE: inicializada aquí
 _markov_model = rust_markov.MarkovChain()
 
 class TrainRequest(BaseModel):
@@ -18,46 +18,57 @@ class TrainRequest(BaseModel):
 
 class GenerateRequest(BaseModel):
     start_word: str = ""
-    length: int = 20
+    length: int = 500  # Default más alto
     random_start: bool = False
     temperature: float = 1.0
+    auto_stop: bool = True  # Detener en puntos finales naturales
 
-class StatsResponse(BaseModel):
-    chain_size: int
-    starters_count: int
-    vocabulary_size: int
+class ArticleRequest(BaseModel):
+    paragraphs: int = 5
+    words_per_paragraph: int = 150
+    temperature: float = 1.0
 
-@app.post("/train", response_model=dict)
+@app.post("/train")
 async def train_model(request: TrainRequest):
-    """Entrenamiento del modelo con texto nuevo. Si append=False, reinicia."""
+    """Entrena con textos masivos (libros completos)"""
     global _markov_model
     
     if not request.append:
         _markov_model = rust_markov.MarkovChain()
     
-    if len(request.text.strip()) < 3:  # Permitir textos cortos para reinicio
-        raise HTTPException(status_code=400, detail="Texto demasiado corto")
+    word_count = len(request.text.split())
     
-    _markov_model.train(request.text)
+    # Entrenar en chunks si es texto masivo (>100k palabras) para evitar bloqueos
+    if word_count > 100_000:
+        words = request.text.split()
+        chunk_size = 50_000
+        for i in range(0, len(words), chunk_size):
+            chunk = " ".join(words[i:i+chunk_size])
+            _markov_model.train(chunk)
+    else:
+        _markov_model.train(request.text)
+    
     stats = _markov_model.get_stats()
     
     return {
         "status": "entrenado",
-        "palabras_unicas": stats[0],
-        "inicios_registrados": stats[1],
-        "vocabulario_total": stats[2] if len(stats) > 2 else 0
+        "palabras_procesadas": word_count,
+        "nodos": stats[0],
+        "inicios": stats[1],
+        "vocabulario": stats[2]
     }
 
-@app.post("/generate", response_model=dict)
+@app.post("/generate")
 async def generate_text(request: GenerateRequest):
-    """Genera texto usando la cadena entrenada con control de temperatura."""
+    """Genera textos extensos (hasta 10,000 palabras)"""
     global _markov_model
     
-    if request.length > 200:
-        raise HTTPException(status_code=400, detail="Longitud máxima: 200")
+    # Límite aumentado a 10,000 palabras (capítulo completo)
+    if request.length > 10_000:
+        raise HTTPException(status_code=400, detail="Máximo 10,000 palabras. Usar /generate/article para textos largos.")
     
     if not (0.0 <= request.temperature <= 2.0):
-        raise HTTPException(status_code=400, detail="Temperatura debe estar entre 0.0 y 2.0")
+        raise HTTPException(status_code=400, detail="Temperatura entre 0.0 y 2.0")
     
     start = None if request.random_start or not request.start_word else request.start_word
     
@@ -67,32 +78,56 @@ async def generate_text(request: GenerateRequest):
             length=request.length, 
             temperature=request.temperature
         )
+        
         return {
             "texto_generado": generated,
-            "longitud": len(generated.split()),
+            "longitud_real": len(generated.split()),
             "inicio_usado": start or "aleatorio",
-            "temperatura": request.temperature,
-            "creatividad": "alta" if request.temperature > 1.2 else "media" if request.temperature > 0.8 else "baja"
+            "temperatura": request.temperature
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/stats", response_model=StatsResponse)
-async def get_stats():
-    """Estadísticas del modelo actual"""
+@app.post("/generate/article")
+async def generate_article(request: ArticleRequest):
+    """Genera artículos completos con múltiples párrafos"""
     global _markov_model
+    
+    if request.paragraphs > 50:
+        raise HTTPException(status_code=400, detail="Máximo 50 párrafos")
+    
+    if request.words_per_paragraph > 500:
+        raise HTTPException(status_code=400, detail="Máximo 500 palabras por párrafo")
+    
+    try:
+        text = _markov_model.generate_article(
+            request.paragraphs,
+            request.words_per_paragraph,
+            request.temperature
+        )
+        
+        return {
+            "texto_completo": text,
+            "parrafos": request.paragraphs,
+            "total_palabras": len(text.split()),
+            "temperatura": request.temperature
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/stats")
+async def get_stats():
     stats = _markov_model.get_stats()
-    return StatsResponse(
-        chain_size=stats[0], 
-        starters_count=stats[1], 
-        vocabulary_size=stats[2] if len(stats) > 2 else 0
-    )
+    return {
+        "nodos": stats[0],
+        "puntos_inicio": stats[1],
+        "vocabulario_total": stats[2]
+    }
 
 @app.get("/health")
 async def health_check():
-    return {"status": "ok", "engine": "rust_markov", "version": "2.0"}
+    return {"status": "ok", "version": "3.0-xl"}
 
 if __name__ == "__main__":
-    print("🚀 Iniciando servidor Markov Chain v2.0 (con temperatura)")
-    print("📊 Modelo inicializado:", _markov_model.get_stats())
+    print("🚀 Markov Chain XL - Sin límites de longitud")
     uvicorn.run(app, host="0.0.0.0", port=8000)
